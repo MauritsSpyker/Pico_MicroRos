@@ -14,7 +14,7 @@
             "name": "PIO Debug",
             "executable": "/home/cafelatte/pico_ros/.pio/build/pico/firmware.elf",
             "projectEnvName": "pico",
-            "toolchainBinDir": "/home/cafelatte/.platformio/packages/toolchain-gccarmnoneeabi/bin",
+            "toolchainBinDir": "/home/cafelatte/.platformio/packages/toolchain-rp2040-earlephilhower/bin",
             "internalConsoleOptions": "openOnSessionStart",
             "svdPath": "/home/cafelatte/.platformio/platforms/raspberrypi/misc/svd/rp2040.svd",
             "preLaunchTask": {
@@ -28,7 +28,7 @@
             "name": "PIO Debug (skip Pre-Debug)",
             "executable": "/home/cafelatte/pico_ros/.pio/build/pico/firmware.elf",
             "projectEnvName": "pico",
-            "toolchainBinDir": "/home/cafelatte/.platformio/packages/toolchain-gccarmnoneeabi/bin",
+            "toolchainBinDir": "/home/cafelatte/.platformio/packages/toolchain-rp2040-earlephilhower/bin",
             "internalConsoleOptions": "openOnSessionStart",
             "svdPath": "/home/cafelatte/.platformio/platforms/raspberrypi/misc/svd/rp2040.svd"
         },
@@ -38,7 +38,7 @@
             "name": "PIO Debug (without uploading)",
             "executable": "/home/cafelatte/pico_ros/.pio/build/pico/firmware.elf",
             "projectEnvName": "pico",
-            "toolchainBinDir": "/home/cafelatte/.platformio/packages/toolchain-gccarmnoneeabi/bin",
+            "toolchainBinDir": "/home/cafelatte/.platformio/packages/toolchain-rp2040-earlephilhower/bin",
             "internalConsoleOptions": "openOnSessionStart",
             "svdPath": "/home/cafelatte/.platformio/platforms/raspberrypi/misc/svd/rp2040.svd",
             "loadMode": "manual"
