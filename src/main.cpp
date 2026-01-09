@@ -5,25 +5,44 @@
 #include <rcl/rcl.h>
 #include <rclc/rclc.h>
 #include <rclc/executor.h>
-#include <std_msgs/msg/int32.h>
+#include <geometry_msgs/msg/vector3.h> 
 
-// ==========================
-// HARDWARE CONFIG
-// ==========================
-// Left: GPIO 0 & 1
-PioEncoder encoderLeft(0); 
-// Right: GPIO 2 & 3
-PioEncoder encoderRight(2);
+// ==========================================
+//    CONFIGURATION
+// ==========================================
+// MAPPING: 1.0 m/s = 255 PWM (Adjust if robot is too fast/slow)
+const float MAX_SPEED_MPS = 2.0; 
 
-const int LED_PIN = 9; // Your debug LED
+// Motor Logic
+const bool INVERT_LEFT_MOTOR  = true; 
+const bool INVERT_RIGHT_MOTOR = false; 
 
-// ==========================
-// ROS GLOBALS
-// ==========================
-rcl_publisher_t pub_left;
-rcl_publisher_t pub_right;
-std_msgs__msg__Int32 msg_left;
-std_msgs__msg__Int32 msg_right;
+// Brake Logic: LOW = Moving, HIGH = Locked
+const int BRAKE_RELEASE_LEVEL = LOW; 
+const int BRAKE_LOCK_LEVEL    = HIGH;
+
+// ==========================================
+//    PINS
+// ==========================================
+PioEncoder encoderLeft(2);  
+PioEncoder encoderRight(0); 
+
+const int PIN_L_PWM = 11; 
+const int PIN_R_PWM = 7; 
+const int PIN_L_DIR = 13; 
+const int PIN_R_DIR = 9; 
+const int PIN_L_BRAKE = 12;
+const int PIN_R_BRAKE = 8;
+const int LED_PIN = 25; 
+
+// ==========================================
+//    ROS GLOBALS
+// ==========================================
+rcl_publisher_t pub_encoders;
+rcl_subscription_t sub_commands; 
+
+geometry_msgs__msg__Vector3 msg_enc;
+geometry_msgs__msg__Vector3 msg_cmd; 
 
 rclc_executor_t executor;
 rclc_support_t support;
@@ -32,131 +51,153 @@ rcl_node_t node;
 rcl_timer_t timer;
 
 bool connected = false;
+unsigned long last_cmd_time = 0;
 
-// ==========================
-// TIMER CALLBACK
-// ==========================
-// This runs only when connected, inside the executor spin
+// ==========================================
+//    HELPER FUNCTIONS
+// ==========================================
+
+void lock_brakes() {
+    digitalWrite(PIN_L_BRAKE, BRAKE_LOCK_LEVEL);
+    digitalWrite(PIN_R_BRAKE, BRAKE_LOCK_LEVEL);
+    // Also cut power to motors to prevent fighting the brake
+    analogWrite(PIN_L_PWM, 0);
+    analogWrite(PIN_R_PWM, 0);
+}
+
+void release_brakes() {
+    digitalWrite(PIN_L_BRAKE, BRAKE_RELEASE_LEVEL);
+    digitalWrite(PIN_R_BRAKE, BRAKE_RELEASE_LEVEL);
+}
+
+void set_motor_speed(int pwm_pin, int dir_pin, float target_vel_mps, bool invert) {
+    // 1. Determine Direction
+    bool forward = (target_vel_mps >= 0);
+    
+    // 2. Map Speed (m/s) to PWM (0-255)
+    float ratio = abs(target_vel_mps) / MAX_SPEED_MPS;
+    if (ratio > 1.0) ratio = 1.0; 
+    
+    int pwm_val = (int)(ratio * 255.0);
+
+    // Deadband
+    if (pwm_val < 15) pwm_val = 0;
+
+    // 3. Write to Pins
+    bool pin_state = forward ? LOW : HIGH;
+    if (invert) pin_state = !pin_state; 
+
+    digitalWrite(dir_pin, pin_state);
+    analogWrite(pwm_pin, pwm_val);
+}
+
+// ==========================================
+//    CALLBACKS
+// ==========================================
+
+// Callback: Receives Velocity (m/s)
+void cmd_callback(const void * msgin) {
+    const geometry_msgs__msg__Vector3 * msg = (const geometry_msgs__msg__Vector3 *)msgin;
+    last_cmd_time = millis();
+
+    // --- BRAKE LOGIC (THE FIX) ---
+    // If request is basically zero (Teleop 'k' or stop), lock the brakes.
+    if (abs(msg->x) < 0.01 && abs(msg->y) < 0.01) {
+        lock_brakes();
+    } 
+    else {
+        // Otherwise, release brakes and drive
+        release_brakes();
+        set_motor_speed(PIN_L_PWM, PIN_L_DIR, msg->x, INVERT_LEFT_MOTOR);
+        set_motor_speed(PIN_R_PWM, PIN_R_DIR, msg->y, INVERT_RIGHT_MOTOR);
+    }
+}
+
+// Timer: Publish Encoders
 void timer_callback(rcl_timer_t * timer, int64_t last_call_time) {
   (void) last_call_time; 
   if (timer != NULL) {
-    // 1. Read & Publish Left
-    msg_left.data = encoderLeft.getCount();
-    rcl_publish(&pub_left, &msg_left, NULL);
-
-    // 2. Read & Publish Right
-    msg_right.data = encoderRight.getCount();
-    rcl_publish(&pub_right, &msg_right, NULL);
+    msg_enc.x = (float)encoderLeft.getCount();
+    msg_enc.y = (float)encoderRight.getCount();
+    rcl_publish(&pub_encoders, &msg_enc, NULL);
   }
 }
 
-// ==========================
-// STATE MACHINE HELPERS
-// ==========================
-// Initialize all ROS entities
+// ==========================================
+//    SETUP & LOOP
+// ==========================================
 bool create_ros_entities() {
     allocator = rcl_get_default_allocator();
+    rclc_support_init(&support, 0, NULL, &allocator);
+    rclc_node_init_default(&node, "pico_hardware_node", "", &support);
 
-    // Init Options
-    if (rclc_support_init(&support, 0, NULL, &allocator) != RCL_RET_OK) return false;
+    rclc_publisher_init_default(&pub_encoders, &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Vector3), "pico/encoders");
+    
+    rclc_subscription_init_default(&sub_commands, &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Vector3), "pico/wheel_cmd");
 
-    // Init Node
-    if (rclc_node_init_default(&node, "pico_encoder_node", "", &support) != RCL_RET_OK) return false;
+    rclc_timer_init_default(&timer, &support, RCL_MS_TO_NS(20), timer_callback);
 
-    // Init Publishers
-    if (rclc_publisher_init_default(&pub_left, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32), "pico/left_encoder") != RCL_RET_OK) return false;
-    if (rclc_publisher_init_default(&pub_right, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32), "pico/right_encoder") != RCL_RET_OK) return false;
-
-    // Init Timer (100ms = 10Hz)
-    if (rclc_timer_init_default(&timer, &support, RCL_MS_TO_NS(100), timer_callback) != RCL_RET_OK) return false;
-
-    // Init Executor
-    if (rclc_executor_init(&executor, &support.context, 1, &allocator) != RCL_RET_OK) return false;
-    if (rclc_executor_add_timer(&executor, &timer) != RCL_RET_OK) return false;
+    rclc_executor_init(&executor, &support.context, 2, &allocator);
+    rclc_executor_add_timer(&executor, &timer);
+    rclc_executor_add_subscription(&executor, &sub_commands, &msg_cmd, &cmd_callback, ON_NEW_DATA);
 
     return true;
 }
 
-// Destroy all ROS entities to clean up memory
 void destroy_ros_entities() {
-    rcl_publisher_fini(&pub_left, &node);
-    rcl_publisher_fini(&pub_right, &node);
+    rcl_publisher_fini(&pub_encoders, &node);
+    rcl_subscription_fini(&sub_commands, &node);
     rcl_timer_fini(&timer);
     rclc_executor_fini(&executor);
     rcl_node_fini(&node);
     rclc_support_fini(&support);
 }
 
-// ==========================
-// SETUP
-// ==========================
 void setup() {
-    // 1. Hardware Init
     pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW); // Off initially
+    pinMode(PIN_L_PWM, OUTPUT); pinMode(PIN_R_PWM, OUTPUT);
+    pinMode(PIN_L_DIR, OUTPUT); pinMode(PIN_R_DIR, OUTPUT);
+    pinMode(PIN_L_BRAKE, OUTPUT);
+    pinMode(PIN_R_BRAKE, OUTPUT);
+    
+    // Start with Brakes Locked
+    lock_brakes();
 
-    // 2. Encoder Init (Always running in background via PIO)
     encoderLeft.begin();
     encoderRight.begin();
+    encoderRight.flip();
 
-    // 3. Serial Transport Init
     Serial.begin(115200);
     set_microros_serial_transports(Serial);
 }
 
-// ==========================
-// LOOP (STATE MACHINE)
-// ==========================
 void loop() {
-    // STATE 1: DISCONNECTED
     if (!connected) {
-        // Ping the agent
         if (rmw_uros_ping_agent(100, 1) == RMW_RET_OK) {
-            // Attempt to create ROS entities
             if (create_ros_entities()) {
                 connected = true;
-                digitalWrite(LED_PIN, HIGH); // LED Solid = Connected
+                digitalWrite(LED_PIN, HIGH);
             } else {
-                // If creation failed, clean up any partial garbage
                 destroy_ros_entities();
             }
         }
-    } 
-    // STATE 2: CONNECTED
-    else {
-        // Spin the executor to handle the timer callback
+    } else {
         rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
-
-        // Periodically check if agent is still alive
-        // (Using a lightweight ping every loop is okay, or you can check only on errors)
+        
+        // --- SAFETY WATCHDOG ---
+        // If PC stops talking for 0.5s, LOCK BRAKES immediately.
+        if (millis() - last_cmd_time > 500) { 
+             lock_brakes();
+        }
+        
         if (rmw_uros_ping_agent(100, 1) != RMW_RET_OK) {
-            // Connection lost! Teardown everything.
             destroy_ros_entities();
             connected = false;
-            digitalWrite(LED_PIN, LOW); // LED Off = Disconnected
+            digitalWrite(LED_PIN, LOW);
+            lock_brakes(); // Safety
         }
     }
 }
-
-// ==========================================
-// THE MAGIC LINKER FIX
-// ==========================================
-extern "C" {
-    bool __atomic_test_and_set(volatile void *ptr, int memorder) {
-        (void)memorder;
-        noInterrupts();
-        volatile bool *p = (volatile bool *)ptr;
-        bool old = *p;
-        *p = true;
-        interrupts();
-        return old;
-    }
-
-    void __atomic_clear(volatile void *ptr, int memorder) {
-        (void)memorder;
-        noInterrupts();
-        volatile bool *p = (volatile bool *)ptr;
-        *p = false;
-        interrupts();
-    }
-}
+extern "C" { bool __atomic_test_and_set(volatile void *p, int m) { (void)m; noInterrupts(); volatile bool *x=(volatile bool*)p; bool o=*x; *x=true; interrupts(); return o; } void __atomic_clear(volatile void *p, int m) { (void)m; noInterrupts(); volatile bool *x=(volatile bool*)p; *x=false; interrupts(); } }
