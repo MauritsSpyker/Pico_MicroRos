@@ -10,16 +10,12 @@
 // ==========================================
 //    CONFIGURATION
 // ==========================================
-// MAPPING: 1.0 m/s = 255 PWM (Adjust if robot is too fast/slow)
+
 const float MAX_SPEED_MPS = 2.0; 
 
 // Motor Logic
-const bool INVERT_LEFT_MOTOR  = true; 
-const bool INVERT_RIGHT_MOTOR = false; 
-
-// Brake Logic: LOW = Moving, HIGH = Locked
-const int BRAKE_RELEASE_LEVEL = LOW; 
-const int BRAKE_LOCK_LEVEL    = HIGH;
+const bool INVERT_LEFT_MOTOR  = false; 
+const bool INVERT_RIGHT_MOTOR = true; 
 
 // ==========================================
 //    PINS
@@ -31,9 +27,9 @@ const int PIN_L_PWM = 11;
 const int PIN_R_PWM = 7; 
 const int PIN_L_DIR = 13; 
 const int PIN_R_DIR = 9; 
-const int PIN_L_BRAKE = 12;
-const int PIN_R_BRAKE = 8;
-const int LED_PIN = 25; 
+const int PIN_START_L = 12;
+const int PIN_START_R = 8;
+const int LED_PIN = 18;
 
 // ==========================================
 //    ROS GLOBALS
@@ -57,24 +53,19 @@ unsigned long last_cmd_time = 0;
 //    HELPER FUNCTIONS
 // ==========================================
 
-void lock_brakes() {
-    digitalWrite(PIN_L_BRAKE, BRAKE_LOCK_LEVEL);
-    digitalWrite(PIN_R_BRAKE, BRAKE_LOCK_LEVEL);
-    // Also cut power to motors to prevent fighting the brake
+void enable_motors() {
+    // START = HIGH (Driver Enabled, Active Braking if PWM is 0)
+    digitalWrite(PIN_START_L, HIGH);
+    digitalWrite(PIN_START_R, HIGH);
+    // Ensure PWM is 0 for holding
     analogWrite(PIN_L_PWM, 0);
     analogWrite(PIN_R_PWM, 0);
 }
 
-void release_brakes() {
-    digitalWrite(PIN_L_BRAKE, BRAKE_RELEASE_LEVEL);
-    digitalWrite(PIN_R_BRAKE, BRAKE_RELEASE_LEVEL);
-}
-
 void set_motor_speed(int pwm_pin, int dir_pin, float target_vel_mps, bool invert) {
-    // 1. Determine Direction
     bool forward = (target_vel_mps >= 0);
     
-    // 2. Map Speed (m/s) to PWM (0-255)
+    // Map Speed (m/s) to PWM (0-255)
     float ratio = abs(target_vel_mps) / MAX_SPEED_MPS;
     if (ratio > 1.0) ratio = 1.0; 
     
@@ -83,7 +74,7 @@ void set_motor_speed(int pwm_pin, int dir_pin, float target_vel_mps, bool invert
     // Deadband
     if (pwm_val < 15) pwm_val = 0;
 
-    // 3. Write to Pins
+    // Write to Pins
     bool pin_state = forward ? LOW : HIGH;
     if (invert) pin_state = !pin_state; 
 
@@ -91,23 +82,42 @@ void set_motor_speed(int pwm_pin, int dir_pin, float target_vel_mps, bool invert
     analogWrite(pwm_pin, pwm_val);
 }
 
+void free_motors() {
+    
+    digitalWrite(PIN_START_L, LOW);
+    digitalWrite(PIN_START_R, LOW);
+    
+    analogWrite(PIN_L_PWM, 0);
+    analogWrite(PIN_R_PWM, 0);
+
+    digitalWrite(PIN_L_DIR, LOW);
+    digitalWrite(PIN_R_DIR, HIGH); 
+}
+
 // ==========================================
 //    CALLBACKS
 // ==========================================
 
-// Callback: Receives Velocity (m/s)
 void cmd_callback(const void * msgin) {
     const geometry_msgs__msg__Vector3 * msg = (const geometry_msgs__msg__Vector3 *)msgin;
     last_cmd_time = millis();
-
-    // --- BRAKE LOGIC (THE FIX) ---
-    // If request is basically zero (Teleop 'k' or stop), lock the brakes.
+    
+    // Check if both wheels are commanded to stop
     if (abs(msg->x) < 0.01 && abs(msg->y) < 0.01) {
-        lock_brakes();
+        enable_motors();
+        
+        // FORCE SYMMETRY: Write both Directions to LOW (or HIGH) manually.
+        // This ensures both drivers are in the exact same electrical state.
+        digitalWrite(PIN_L_DIR, LOW); 
+        digitalWrite(PIN_R_DIR, HIGH);
+        
+        // Ensure 0 PWM
+        analogWrite(PIN_L_PWM, 0);
+        analogWrite(PIN_R_PWM, 0);
     } 
     else {
-        // Otherwise, release brakes and drive
-        release_brakes();
+        // Moving: Use standard logic (which will invert one side)
+        enable_motors();
         set_motor_speed(PIN_L_PWM, PIN_L_DIR, msg->x, INVERT_LEFT_MOTOR);
         set_motor_speed(PIN_R_PWM, PIN_R_DIR, msg->y, INVERT_RIGHT_MOTOR);
     }
@@ -159,11 +169,14 @@ void setup() {
     pinMode(LED_PIN, OUTPUT);
     pinMode(PIN_L_PWM, OUTPUT); pinMode(PIN_R_PWM, OUTPUT);
     pinMode(PIN_L_DIR, OUTPUT); pinMode(PIN_R_DIR, OUTPUT);
-    pinMode(PIN_L_BRAKE, OUTPUT);
-    pinMode(PIN_R_BRAKE, OUTPUT);
+    pinMode(PIN_START_L, OUTPUT);
+    pinMode(PIN_START_R, OUTPUT);
     
-    // Start with Brakes Locked
-    lock_brakes();
+    // Default state: Active Braking / Enabled
+    enable_motors();
+    
+    set_motor_speed(PIN_L_PWM, PIN_L_DIR, 0, INVERT_LEFT_MOTOR);
+    set_motor_speed(PIN_R_PWM, PIN_R_DIR, 0, INVERT_RIGHT_MOTOR);
 
     encoderLeft.begin();
     encoderRight.begin();
@@ -179,6 +192,11 @@ void loop() {
             if (create_ros_entities()) {
                 connected = true;
                 digitalWrite(LED_PIN, HIGH);
+                
+                // --- CRITICAL FIX ---
+                // Reset the watchdog timer immediately upon connection.
+                // This prevents the watchdog from firing instantly before the first command arrives.
+                last_cmd_time = millis(); 
             } else {
                 destroy_ros_entities();
             }
@@ -187,16 +205,16 @@ void loop() {
         rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
         
         // --- SAFETY WATCHDOG ---
-        // If PC stops talking for 0.5s, LOCK BRAKES immediately.
+        // If PC stops talking for 0.5s, Release Brakes (Free Roll)
         if (millis() - last_cmd_time > 500) { 
-             lock_brakes();
+             free_motors();
         }
         
         if (rmw_uros_ping_agent(100, 1) != RMW_RET_OK) {
             destroy_ros_entities();
             connected = false;
             digitalWrite(LED_PIN, LOW);
-            lock_brakes(); // Safety
+            free_motors();
         }
     }
 }
